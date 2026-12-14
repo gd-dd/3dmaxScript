@@ -248,7 +248,7 @@ class MaxPanel(QWidget):
             self.asset_library_button=self.button('打开角色与动画资产',self.open_animation_library)
             box.addWidget(self.asset_library_button)
         self.tool_grids=[]
-        groups=[('角色与绑定',('rig-workbench','retarget','ribbon')),
+        groups=[('角色与绑定',('rig-workbench','drag-weights','retarget','ribbon')),
                 ('动画处理',('animation-bake','keyframe-formula','parent-keep-world','root-cleanup')),
                 ('模型与导入',('material-split','pmx-import','uv-overlap'))]
         by_id={item['id']:item for item in spec['tools']}

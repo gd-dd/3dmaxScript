@@ -31,6 +31,7 @@ public static class Engine {
     }
     public static string UserRoot = Path.Combine(LocalDataRoot(), "LXMaxTools");
     public static readonly Dictionary<string,string> Plugins = new Dictionary<string,string> {
+        {"drag-weights", "LX_DragWeights.ms"},
         {"animation-bake", "动画烘焙工具.ms"}, {"keyframe-formula", "自定义公式关键帧.ms"},
         {"material-split", "按材质ID拆分模型.ms"}, {"parent-keep-world", "保持位移建立父子.ms"},
         {"pmx-import", "PMX导入.ms"}, {"root-cleanup", "清理根骨骼.ms"},
