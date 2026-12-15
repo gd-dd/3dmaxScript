@@ -15,7 +15,7 @@ def average(rows, locked, limit):
         raise ValueError('选区的所有影响都已锁定。')
     result = {}
     for i, row in rows.items():
-        fixed = {k: v for k, v in row.items() if k in locked}
+        fixed = {k: v for k, v in row.items() if k in locked or v == 0.}
         free = 1. - sum(fixed.values())
         if free > 1e-7:
             fixed.update((k, weight * free / total) for k, weight in totals.items())

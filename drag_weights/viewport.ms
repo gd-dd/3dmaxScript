@@ -11,7 +11,7 @@ fn LXDragRows skin ids =
         for j = 1 to (skinOps.getVertexWeightCount skin i) do
         (
             local w = skinOps.getVertexWeight skin i j
-            if w > 0 do append row #(skinOps.getVertexWeightBoneID skin i j, w)
+            append row #(skinOps.getVertexWeightBoneID skin i j, w)
         )
         row
     )
@@ -32,6 +32,20 @@ fn LXDragWrite skin rows =
         skinOps.replaceVertexWeights skin index ids values
     )
     skinOps.invalidate skin 1
+)
+-- Max's Views > Show Transform Gizmo action. Table indices vary by plug-in set.
+fn LXDragAxisAction =
+(
+    for i = 1 to actionMan.numActionTables do
+    (
+        local tbl = actionMan.getActionTable i
+        if tbl.id == 0 do for j = 1 to tbl.numActionItems do
+        (
+            local item = tbl.getActionItem j
+            if item.id == 40105 do return item
+        )
+    )
+    undefined
 )
 fn LXDragMarkers coords =
 (
@@ -59,7 +73,9 @@ fn LXDragStopWatch =
 fn LXDragProject p =
 (
     gw.setTransform (matrix3 1)
-    gw.wTransPoint p applyUIScaling:false
+    -- Output coordinates use removeUIScaling. Keep native pixels here so the
+    -- viewport HWND, SnapPoint and mapScreenToWorldRay all use the same units.
+    gw.wTransPoint p removeUIScaling:false
 )
 fn LXDragSnap x y =
 (

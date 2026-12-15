@@ -8,6 +8,12 @@ from drag_weights.weights import average, hit_axis
 
 
 class EnvelopeControlsTests(unittest.TestCase):
+    def test_average_retains_zero_slots_without_spreading_unused_bones(self):
+        source = {1: {1: .5, 2: .5, 3: 0.}, 2: {1: 1., 4: 0.}}
+        result = average(source, set(), 3)
+        self.assertEqual(result[1], {1: .75, 2: .25, 3: 0.})
+        self.assertEqual(result[2], {1: .75, 2: .25, 4: 0.})
+
     def test_mean_uses_zero_for_absent_bones_and_preserves_source(self):
         source = {4: {1: .2, 2: .8}, 5: {2: .4, 7: .6}}
         result = average(source, set(), 3)

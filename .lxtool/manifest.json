@@ -3,7 +3,7 @@
   "kind": "lx-tool",
   "name": "Max 工具集",
   "description": "管理 Max 实例，在 Max 内完成骨骼、蒙皮、权重与表情流程。",
-  "version": "0.0.19",
+  "version": "0.0.20",
   "category": "DCC 工具",
   "icon": ".lxtool/icon.png",
   "readme": ".lxtool/README.md",
@@ -34,7 +34,7 @@
     "自定义公式关键帧.ms": "a1cdc7aca71f9906f757d172eb75dba5a16da503bd849e74cff1b4c54c0fb851",
     ".lxtool/icon.png": "ad4088b8e786172e357797ca93f37dc7f5097b509dc99904ef5cae534f56ddeb",
     ".lxtool/panel.json": "7692bf6b7411a17ce635ee3243bcc00f568686e5ecaddf0d0d304d675286fee3",
-    ".lxtool/README.md": "55872a2f35934d85966653270783d20d506a3258ecd087c37a4764d5316465ff",
+    ".lxtool/README.md": "6ca7b9833f0668c5bdfbb99c6c26fe7f61db20b72c1e1628789bde15038f4aea",
     "bridge/LXMaxBridge.ms": "96a6ea2bce8d13a9af851b17cdac90c5baa6b1d13e03b6c0ecd876551e4246dd",
     "bin/LXMaxSession.exe": "5ca856ec4ba4fe524001ecdd598f3134e9030e5c5db8816dc577687b24f22c52",
     "ui/panel.py": "59ff678ce8ba4eff673153f58209004d5c943573c77cfb252f48cc9c3bc545ac",
@@ -111,13 +111,14 @@
     "drag_weights/__init__.py": "5b3b2864d724b5f97a302dbe8dcf4a7b3095739b6aaf9f8f96d1d05b66cbfe7c",
     "drag_weights/display.py": "0d02ac4c426ac4aed3dc3ff3cee71589bcff16493507bcf84fabb9ea6f1cce27",
     "drag_weights/handle.py": "4c2b9a58730d471cfcf57453e43462dd158c3d77d84ced256ab36a6d47749972",
-    "drag_weights/skin.py": "85b9f9c593ef571e40525f179e73961b458d7517f8f95add0dab0281504213f3",
+    "drag_weights/skin.py": "d423b6178a4abb43fec4b9a196e47717e6aeccdccf400ebdec807c7973c0882d",
     "drag_weights/solver.py": "966d0afbe970c20a41014f1c27b3d8bb9466c2d191da37e43eb774676a8069f7",
-    "drag_weights/viewport.ms": "99dc3f44b587fa3f4c14f63b8a2b5ed95675ab18503cb5620cb7330232914437",
-    "drag_weights/window.py": "985edf562785f9148e133847d7d38916fe66d1178123569c007778c5ef0a18d5",
-    "drag_weights/weights.py": "76b9c8d273efeb9f26f87a7c3d77173d26896e549e6295a37f22a2fd2f8b682b"
+    "drag_weights/viewport.ms": "6e0d280e8903b956a4d69be1b12aa58da1293a362aecabbd178cf28e9c8b4f83",
+    "drag_weights/window.py": "05132f35c811b2063c607e696c277d0895505d88348db5d05ba00d3b2e006126",
+    "drag_weights/weights.py": "d66d3153138d36e7160040129f3fffef3b65a567903d0c278610decdbe9be172",
+    "drag_weights/picking.py": "057daa8573740ef4535e6792f1d3131223f3399e36532134dc1da4bae124dd9a"
   },
-  "releaseNotes": "拖点权重映射改为在 Skin 编辑封套内连续选点和拖动，默认保持权重着色，可切回 Max 显示设置。改用 Skin 原生撤销，移除临时控制点和撤销回调写权重。集成权重工具、平均选中权重和 XYZ 位移输入。用过旧版拖点的 Max 请先保存场景，重启 Max 再使用新版。",
+  "releaseNotes": "拖点权重映射修正高 DPI 视口轴心偏移。拖点轴与 Max 原轴独立控制，新增连续添加和减少骨骼模式，可从视口或层级目录选骨。拖至零权重后保留影响，支持手动清除所选顶点的 0 影响骨骼。请保存场景并重启 Max 后使用新版。",
   "publishedAt": "2026-12-15",
   "minClientVersion": "0.0.2"
 }

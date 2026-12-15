@@ -43,22 +43,57 @@ def positions(obj, ids, count):
 
 
 def different(a, b, tolerance=2e-5):
-    return any(abs(a.get(k, 0.) - b.get(k, 0.)) > tolerance for k in a.keys() | b.keys())
+    return a.keys() != b.keys() or any(
+        (v == 0.) != (b[k] == 0.) or not math.isclose(v, b[k], rel_tol=0., abs_tol=tolerance)
+        for k, v in a.items())
 
 
-def write(skin, changes, verify=False):
+def zero_groups(skin, groups):
+    """Set real zero slots in Skin. ReplaceVertexWeights alone discards them."""
+    selected = tuple(rt.skinOps.getSelectedVertices(skin))
+    active = int(rt.skinOps.getSelectedBone(skin) or 0)
+    try:
+        for key, ids in groups.items():
+            rt.skinOps.selectVertices(skin, rt.Array(*ids))
+            rt.skinOps.selectBone(skin, key)
+            if not rt.skinOps.setWeight(skin, 0.):
+                raise RuntimeError('Skin 无法保留零权重。')
+    finally:
+        rt.skinOps.selectVertices(skin, rt.Array(*selected))
+        if active:
+            rt.skinOps.selectBone(skin, active)
+
+
+def write(skin, changes, verify=False, evaluate=None):
     if not changes:
         return
     batch = []
+    zeros = {}
     for vertex, row in changes.items():
         if not row or abs(sum(row.values()) - 1) > 2e-5 or not all(0 <= v <= 1.00001 for v in row.values()):
             raise ValueError(f'顶点 {vertex} 的权重无法归一化。')
         batch.extend((vertex, len(row)))
         batch.extend(row)
-        batch.extend(row.values())
+        missing = [k for k, value in row.items() if value == 0.]
+        if missing:
+            # Seed slots before zeroing each group. Scaling all nonzero values
+            # equally preserves their ratios when Skin normalizes the result.
+            for key in missing:
+                zeros.setdefault(key, []).append(vertex)
+            batch.extend(v * .999 if v else .001 / len(missing) for v in row.values())
+        else:
+            batch.extend(row.values())
     rt.LXDragWrite(skin, rt.Array(*batch))
+    if zeros:
+        zero_groups(skin, zeros)
     if verify:
-        rt.completeRedraw()
+        if evaluate is not None:
+            # When picking, redraw is suppressed. Evaluate Skin explicitly so
+            # normalized weights refer to the new slots, not their old indices.
+            mesh = rt.snapshotAsMesh(evaluate)
+            rt.delete(mesh)
+        else:
+            rt.completeRedraw()
         actual = rows(skin, changes)
         for i, row in changes.items():
             if different(actual[i], row):
@@ -158,10 +193,9 @@ class Vertex:
         prior = tuple(row.get(k, 0.) / self.mass for k in self.keys)
         weights = self.projection.solve(target, prior)
         result = dict(self.fixed)
-        total = sum(w for w in weights if w > 1e-8)
+        total = sum(weights)
         for key, w in zip(self.keys, weights):
-            if w > 1e-8:
-                result[key] = w * self.mass / total
+            result[key] = w * self.mass / total
         return result, blend((self.endpoints[k] for k in result), result.values())
 
 
@@ -191,7 +225,7 @@ class Session:
         if rt.skinOps.getNumberVertices(self.skin) != self.count or bones(self.skin) != self.bones:
             raise ValueError('拓扑或骨骼列表已改变，请重新读取。')
 
-    def prepare(self, ids, extra=()):
+    def prepare(self, ids):
         self.check()
         self.ids = tuple(ids)
         self.before = rows(self.skin, self.ids)
@@ -201,12 +235,12 @@ class Session:
             return
         self.drag_error = ''
         for i, row in self.before.items():
-            if (not row or abs(sum(row.values()) - 1) > 2e-5 or
+            if (not row or not math.isclose(sum(row.values()), 1., abs_tol=2e-5) or
                     rt.skinOps.isUnNormalizeVertex(self.skin, i) or rt.skinOps.isRigidVertex(self.skin, i)):
                 raise ValueError(f'顶点 {i} 需要归一化、非刚性 Skin 权重。')
             if self.skin.enableDQ and rt.skinOps.getVertexDQWeight(self.skin, i) > 1e-6:
                 raise ValueError(f'顶点 {i} 正在使用双四元数，请先切换至线性蒙皮。')
-        supports = {i: sorted(set(row).union(extra)) for i, row in self.before.items()}
+        supports = {i: sorted(row) for i, row in self.before.items()}
         starts = positions(self.obj, ids, self.count)
         probes = bind_samples(self.obj, self.skin, self.bones, supports, self.before, starts)
         if probes is None:
@@ -278,6 +312,14 @@ class Session:
         from .weights import average
         self.commit(average(self.before, self.locked, self.skin.bone_Limit), 'LX 平均选中权重')
 
+    def clean_zeros(self):
+        desired = {i: {k: w for k, w in row.items() if w != 0. or k in self.locked}
+                   for i, row in self.before.items()}
+        count = sum(len(self.before[i]) - len(row) for i, row in desired.items())
+        if count:
+            self.commit(desired, 'LX 清除 0 影响骨骼')
+        return count
+
     def finish(self):
         if not self.active:
             return
@@ -309,10 +351,18 @@ class Session:
             if result is False:
                 raise ValueError('Skin 没有完成操作，请检查选点、骨骼和复制缓冲区。')
             rt.redrawViews()
-            if self.locked:
-                for i, row in rows(self.skin, self.ids).items():
-                    if any(abs(row.get(k, 0.) - self.before[i].get(k, 0.)) > 2e-5 for k in self.locked):
-                        raise ValueError('操作会改变锁定影响，已取消。')
+            retained = {}
+            for i, row in rows(self.skin, self.ids).items():
+                if not row or not math.isclose(sum(row.values()), 1., abs_tol=2e-5):
+                    raise ValueError(f'顶点 {i} 未返回有效权重，已取消。')
+                if any(abs(row.get(k, 0.) - self.before[i].get(k, 0.)) > 2e-5 for k in self.locked):
+                    raise ValueError('操作会改变锁定影响，已取消。')
+                missing = self.before[i].keys() - row.keys()
+                if missing:
+                    if len(missing) + len(row) > self.skin.bone_Limit:
+                        raise ValueError(f'顶点 {i} 无法保留全部影响，请先手动清理或调整上限。')
+                    retained[i] = {**row, **dict.fromkeys(missing, 0.)}
+            write(self.skin, retained, verify=True)
 
     def edit(self, bone, remove=False, amount=.05):
         self.check()
@@ -325,7 +375,7 @@ class Session:
             raise ValueError('无法编辑锁定或不存在的影响。')
         adding = key is None
         old = rows(self.skin, range(1, self.count + 1) if adding else self.ids)
-        if any(not row or abs(sum(row.values()) - 1) > 2e-5 for row in old.values()):
+        if any(not row or not math.isclose(sum(row.values()), 1., abs_tol=2e-5) for row in old.values()):
             raise ValueError('请先处理未归一化或未赋权的顶点。')
         try:
             with transaction('LX 剔除影响' if remove else 'LX 添加影响'):
@@ -343,8 +393,15 @@ class Session:
                     if remove:
                         if key not in row:
                             continue
-                        row.pop(key)
+                        if row.pop(key) == 0.:
+                            desired[i] = row
+                            continue
                     elif key in row:
+                        continue
+                    elif amount == 0:
+                        if len(row) >= self.skin.bone_Limit:
+                            raise ValueError(f'顶点 {i} 已达到 Skin 影响上限，请先清除 0 影响或调整上限。')
+                        desired[i] = {**row, key: 0.}
                         continue
                     unlocked = sum(w for k, w in row.items() if k not in self.locked)
                     mass = 1 - sum(w for k, w in row.items() if k in self.locked)
@@ -352,15 +409,16 @@ class Session:
                         raise ValueError(f'顶点 {i} 没有可分配的其他影响，请先添加或解锁。')
                     weight = 0 if remove else min(amount, mass)
                     desired[i] = {k: w if k in self.locked else w * (mass-weight) / unlocked
-                                  for k, w in row.items() if k in self.locked or weight < mass}
-                    if weight:
+                                  for k, w in row.items()}
+                    if not remove:
                         desired[i][key] = weight
                     if len(desired[i]) > self.skin.bone_Limit:
                         raise ValueError(f'顶点 {i} 已达到 Skin 影响上限，请先剔除或调整上限。')
                 # Adding a bone may recalculate envelopes elsewhere in the mesh.
                 now = rows(self.skin, old) if adding else old
                 touched = {i for i in old if different(old[i], desired[i]) or different(old[i], now[i])}
-                write(self.skin, {i: desired[i] for i in touched.union(self.ids)}, verify=True)
+                write(self.skin, {i: desired[i] for i in touched.union(self.ids)}, verify=True,
+                      evaluate=self.obj)
                 actual = rows(self.skin, old)
                 if any(different(desired[i], actual[i]) for i in old):
                     raise RuntimeError('Skin 自动包络修改了其他顶点，已停止。')
@@ -368,6 +426,7 @@ class Session:
             self.bones = bones(self.skin)
             with pymxs.undo(False):
                 current = rows(self.skin, old)
-                write(self.skin, {i: row for i, row in old.items() if different(row, current[i])}, verify=True)
+                write(self.skin, {i: row for i, row in old.items() if different(row, current[i])},
+                      verify=True, evaluate=self.obj)
             raise
         return key

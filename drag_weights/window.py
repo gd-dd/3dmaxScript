@@ -16,6 +16,7 @@ from shiboken6 import isValid
 from rig.theme import STYLE, apply_popup_palette
 from .display import Display, color
 from .handle import Axes, MoveHandle
+from .picking import BonePicker
 from .skin import Session
 from .solver import blend
 
@@ -101,7 +102,9 @@ class WeightWindow(QDockWidget):
         self.busy = self.refresh_needed = False
         self.last_poll = self.last_stats = 0.
         self.last_selection = None
-        self.extra = set()
+        self.picker = None
+        self.axis_action = None
+        self.saved_axis = None
         self.items = {}
         self.original = None
         scroll = QScrollArea()
@@ -132,10 +135,15 @@ class WeightWindow(QDockWidget):
         info.addWidget(self.summary)
         layout.addWidget(card)
         opts = row(layout)
-        self.enabled_axes = QCheckBox('视口拖点轴')
+        self.enabled_axes = QCheckBox('拖点轴')
+        self.enabled_axes.setToolTip('拖点轴优先响应。按住 Ctrl、Shift 或 Alt 暂时让出视口。')
         self.enabled_axes.setChecked(True)
         self.enabled_axes.toggled.connect(lambda: self.run(self.rebuild_axes))
         opts.addWidget(self.enabled_axes)
+        self.hide_max = QCheckBox('隐藏 Max 轴')
+        self.hide_max.setToolTip('暂时隐藏 Max 原生变换轴，取消或关闭工具时恢复原显示设置。')
+        self.hide_max.toggled.connect(lambda: self.run(self.apply_max_axis))
+        opts.addWidget(self.hide_max)
         self.shading = QCheckBox('保持权重着色')
         self.shading.setChecked(True)
         self.shading.setToolTip('开启时保持 Skin 权重着色，关闭后恢复 Max 原有设置。')
@@ -249,14 +257,22 @@ class WeightWindow(QDockWidget):
         self.amount.setRange(0, 99)
         self.amount.setValue(5)
         self.amount.setSuffix(' %')
-        self.amount.setToolTip('添加时的初始权重。0% 只加入本次拖动的可用骨骼。')
+        self.amount.setToolTip('添加时的初始权重。0% 也会在 Skin 保留影响。')
         add.addWidget(self.amount)
-        self.add_button = self.button(add, '添加影响', self.add_bone)
+        self.add_button = self.button(add, '加入所选', self.add_bone)
+        self.remove_button = self.button(add, '剔除选中', self.remove)
         edits = row(layout)
-        self.scene_button = self.button(edits, '拾取场景骨骼并添加', self.pick_bone)
-        self.remove_button = self.button(edits, '剔除选中影响', self.remove)
+        self.plus_mode = self.button(edits, '添加骨骼', lambda: self.toggle_pick(False))
+        self.minus_mode = self.button(edits, '减少骨骼', lambda: self.toggle_pick(True))
+        self.clean_button = self.button(edits, '清除 0 影响骨骼', self.clean_zeros)
+        self.clean_button.setToolTip('仅清除所选顶点上权重恰好为 0 的未锁定影响。保留 Skin 骨骼。')
+        for button in (self.plus_mode, self.minus_mode):
+            button.setCheckable(True)
+            button.setStyleSheet('QPushButton:checked {background:#547932;color:white;font-weight:bold;}')
+            button.setToolTip('暂时隐藏模型，在场景资源管理器或视口连续点选。再次点击结束。')
         self.remove_button.setToolTip('只从所选顶点移除，保留 Skin 骨骼。')
-        for button in (self.add_button, self.scene_button, self.remove_button):
+        self.edit_buttons = (self.plus_mode, self.minus_mode, self.clean_button, self.add_button, self.remove_button)
+        for button in self.edit_buttons:
             button.setEnabled(False)
         draw = row(layout)
         draw.addWidget(label('视口绘制', 'heading'))
@@ -343,6 +359,7 @@ class WeightWindow(QDockWidget):
             if rt.subObjectLevel != 1:
                 rt.subObjectLevel = 1
         self.session = Session(obj, skin)
+        self.apply_max_axis()
         self.apply_shading()
         self.model.setText(f'{obj.name}   /   {skin.name}')
         self.model.setToolTip(self.model.text())
@@ -358,6 +375,23 @@ class WeightWindow(QDockWidget):
                 combo.addItem(f'{b.name}   ·   {key}', key)
             combo.setCurrentIndex(max(0, combo.findData(previous)))
             combo.blockSignals(False)
+
+    def apply_max_axis(self, restore=False):
+        if not restore and self.session and self.hide_max.isChecked():
+            if self.axis_action is None:
+                self.axis_action = rt.LXDragAxisAction()
+            if self.axis_action is None:
+                raise ValueError('当前 Max 没有可用的显示变换轴命令。')
+            if self.saved_axis is None:
+                self.saved_axis = bool(self.axis_action.isChecked)
+            desired = False
+        elif self.saved_axis is not None:
+            desired, self.saved_axis = self.saved_axis, None
+        else:
+            return
+        if bool(self.axis_action.isChecked) != desired:
+            rt.execute('max showaxisicon')
+            rt.setNeedsRedraw()
 
     def apply_shading(self):
         if not self.session:
@@ -386,11 +420,9 @@ class WeightWindow(QDockWidget):
             return
         if selection is None:
             selection = tuple(int(i) for i in rt.skinOps.getSelectedVertices(s.skin))
-        if selection != self.last_selection:
-            self.extra.clear()
         self.last_selection = selection
         self.clear_view()
-        s.prepare(selection, self.extra)
+        s.prepare(selection)
         self.count_selection()
         if not s.ids:
             self.summary.setText('等待选择顶点')
@@ -416,7 +448,9 @@ class WeightWindow(QDockWidget):
         for name, button in self.controls.items():
             button.setEnabled(not (single and name in ('average','ringSelection','loopSelection')))
         self.add_button.setEnabled(True)
-        self.scene_button.setEnabled(True)
+        self.plus_mode.setEnabled(True)
+        self.minus_mode.setEnabled(True)
+        self.clean_button.setEnabled(True)
         self.rebuild_axes()
         self.draw()
         if s.drag_error:
@@ -467,7 +501,7 @@ class WeightWindow(QDockWidget):
         self.display = None
         self.items = {}
         self.tree.clear()
-        for button in (*self.controls.values(), self.scene_button, self.add_button, self.remove_button):
+        for button in (*self.controls.values(), *self.edit_buttons):
             button.setEnabled(False)
         rt.setNeedsRedraw()
 
@@ -526,10 +560,6 @@ class WeightWindow(QDockWidget):
             self.refresh_needed = True
             raise
         self.populate_bones()
-        if remove:
-            self.extra.discard(key)
-        else:
-            self.extra.add(key)
         self.read()
         if key in self.items:
             rt.skinOps.selectBone(s.skin, key)
@@ -542,13 +572,85 @@ class WeightWindow(QDockWidget):
             raise ValueError('请从搜索结果中选中一个骨骼。')
         self.edit(self.session.bones[self.pick.itemData(index)])
 
-    def pick_bone(self):
-        self.stop()
-        bone = rt.pickObject(message='拾取一根骨骼或辅助节点，右键取消。')
-        if bone is not None and rt.isValidNode(bone):
-            self.edit(bone)
-        else:
-            self.rebuild_axes()
+    def clean_zeros(self):
+        count = self.current_selection().clean_zeros()
+        self.read()
+        self.message(f'已清除选中点的 {count} 个零权重影响。未移除 Skin 骨骼。')
+
+    def pick_controls(self):
+        pick = self.picker
+        self.tree.setColumnHidden(2, bool(pick))
+        for control in (self.bind_button, self.enabled_axes, self.shading, self.mode,
+                        self.direction, self.pick, self.tree):
+            control.setEnabled(not pick)
+        for mode, button, text in ((False, self.plus_mode, '添加'), (True, self.minus_mode, '减少')):
+            active = bool(pick and mode == pick.remove)
+            button.setText(('结束' + text) if active else (text + '骨骼'))
+            button.setChecked(active)
+            button.setEnabled(bool(self.session and self.session.ids))
+        if pick:
+            verb = '减少' if pick.remove else '添加'
+            self.influence_title.setText('本轮拾取记录')
+            self.tree.headerItem().setText(1, '操作')
+            self.tree.headerItem().setText(2, '')
+            self.summary.setText(f'{verb}模式   ·   已保留 {len(pick.ids)} 个选中点')
+            self.message(f'在层级目录或视口点选骨骼，点击「结束{verb}」回到编辑封套。')
+
+    def toggle_pick(self, remove):
+        try:
+            if self.picker:
+                if self.picker.remove == remove:
+                    self.finish_pick()
+                else:
+                    self.picker.remove = remove
+                return
+            s = self.current_selection()
+            s.check()
+            picker = BonePicker(s, remove)
+            self.clear_view()
+            self.picker = picker
+            try:
+                picker.start()
+            except Exception:
+                self.finish_pick()
+                raise
+        finally:
+            self.pick_controls()
+
+    def finish_pick(self, refresh=True):
+        picker, self.picker = self.picker, None
+        if not picker:
+            return
+        try:
+            picker.finish()
+        finally:
+            self.pick_controls()
+        if refresh:
+            self.refresh_needed = False
+            self.session = Session(picker.obj, picker.skin)
+            self.populate_bones()
+            self.apply_shading()
+            self.read()
+
+    def poll_pick(self):
+        if self.refresh_needed or not rt.isValidNode(self.picker.obj):
+            self.finish_pick()
+            return
+        nodes = list(rt.selection)
+        if not nodes:
+            return
+        picker = self.picker
+        verb = '减少' if picker.remove else '添加'
+        try:
+            for node in nodes:
+                picker.apply(node, self.amount.value() / 100.)
+                item = QTreeWidgetItem(self.tree, [str(node.name), verb, ''])
+                self.tree.scrollToItem(item)
+        except Exception:
+            if list(rt.selection) or not rt.isValidNode(picker.obj) or not picker.obj.isNodeHidden:
+                self.finish_pick()
+            raise
+        self.message(f'已{verb} {nodes[-1].name}。继续点选，或点击「结束{verb}」。')
 
     def remove(self):
         item = self.tree.currentItem()
@@ -632,6 +734,8 @@ class WeightWindow(QDockWidget):
         self.abort_drag()
 
     def reset_model(self, restore=True):
+        self.apply_max_axis(restore=True)
+        self.finish_pick(refresh=False)
         self.stop()
         if self.original:
             obj, skin, level, vertex_filter = self.original
@@ -673,7 +777,7 @@ class WeightWindow(QDockWidget):
             item.setToolTip(2, f'选区平均权重 {w:.3%}')
             item.setData(2, Qt.ItemDataRole.UserRole, w)
         mode = f'单点  #{s.ids[0]}' if len(s.ids) == 1 else f'多点  {len(s.ids)} 个'
-        count = sum(t > 0 for t in totals.values())
+        count = len(totals)
         self.summary.setText(f'{mode}    ·    {count} 根影响骨骼    ·    {len(s.clamped)} 个到达边界')
 
     def tick(self):
@@ -690,6 +794,9 @@ class WeightWindow(QDockWidget):
             return
         if rt.theHold.Holding() or rt.mouse.buttonStates[0]:
             return
+        if self.picker:
+            self.poll_pick()
+            return
         if (not rt.isValidNode(s.obj) or rt.modPanel.getCurrentObject() != s.skin
                 or rt.subObjectLevel != 1 or list(rt.selection) != [s.obj]):
             self.reset_model(restore=False)
@@ -700,7 +807,6 @@ class WeightWindow(QDockWidget):
             self.refresh_needed = False
             self.session = Session(s.obj, s.skin)
             self.populate_bones()
-            self.extra.clear()
             self.read()
             return
         ids = tuple(rt.skinOps.getSelectedVertices(s.skin))
@@ -718,7 +824,10 @@ class WeightWindow(QDockWidget):
                 self.handle.align('max',None)
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape and self.axes.pressed:
+        if event.key() == Qt.Key.Key_Escape and self.picker:
+            self.run(self.finish_pick)
+            event.accept()
+        elif event.key() == Qt.Key.Key_Escape and self.axes.pressed:
             self.run(self.abort_drag)
             event.accept()
         else:
@@ -745,6 +854,7 @@ def scene_event(event):
         # Skin owns the restore record. Do not run any UI or SkinOps in the hold.
         _window.refresh_needed = True
     elif event == 'filePreSave':
+        _window.finish_pick()
         _window.abort_drag()
     else:
         _window.close()
