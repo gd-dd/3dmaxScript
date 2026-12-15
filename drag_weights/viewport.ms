@@ -18,8 +18,24 @@ fn LXDragRows skin ids =
 )
 fn LXDragWrite skin rows =
 (
-    for row in rows do skinOps.replaceVertexWeights skin row[1] row[2] row[3]
+    -- Flat stream avoids constructing three pymxs wrappers per vertex per tick.
+    local cursor = 1
+    while cursor <= rows.count do
+    (
+        local index = rows[cursor]
+        local n = rows[cursor+1]
+        cursor += 2
+        local ids = for j = cursor to (cursor+n-1) collect rows[j]
+        cursor += n
+        local values = for j = cursor to (cursor+n-1) collect rows[j]
+        cursor += n
+        skinOps.replaceVertexWeights skin index ids values
+    )
     skinOps.invalidate skin 1
+)
+fn LXDragMarkers coords =
+(
+    for i=1 to coords.count by 3 collect [coords[i],coords[i+1],coords[i+2]]
 )
 fn LXDragPositions obj ids countExpected =
 (
@@ -39,16 +55,27 @@ fn LXDragStopWatch =
     deleteAllChangeHandlers id:#LXDragMapping
     LXDragPoseDirty = false
 )
-fn LXDragTrackHandle node =
+-- Camera projection and snapping use the active native viewport, in device pixels.
+fn LXDragProject p =
 (
-    deleteAllChangeHandlers id:#LXDragNativeMove
-    -- Max can run a modal tracking loop during axis drags. Sample the final
-    -- snapped transform here too, even when a Qt timer has not yet fired.
-    when transform node changes id:#LXDragNativeMove handleAt:#redrawViews do
-    (
-        if theHold.holding() or mouse.buttonStates[1] do
-            python.Execute "from drag_weights.window import native_preview; native_preview()"
-    )
+    gw.setTransform (matrix3 1)
+    gw.wTransPoint p applyUIScaling:false
+)
+fn LXDragSnap x y =
+(
+    if not snapMode.active then return undefined
+    local g = (dotNetClass "Autodesk.Max.GlobalInterface").Instance
+    local v = g.COREInterface.ActiveViewExp
+    local pt = g.IPoint2NS.Create x y
+    local outPt = g.IPoint2NS.Create 0 0
+    local flags = (dotNetClass "Autodesk.Max.SnapFlags")
+    local kind = if (snapMode.type as string) == "3D" then flags.In3d else flags.InPlane
+    v.SnapPreview pt outPt undefined 0
+    local hit = v.SnapPoint pt outPt undefined kind
+    if snapMode.hit then (
+        local p = snapMode.worldHitPoint
+        if p != undefined then p else [hit.x,hit.y,hit.z]
+    ) else undefined
 )
 fn LXDragWatch nodes =
 (

@@ -19,7 +19,8 @@ def box(node):
 
 class Display:
     def __init__(self, session):
-        self.keys = sorted({k for v in session.vertices.values() for k in v.endpoints})
+        self.keys = sorted({k for v in session.vertices.values() for k in v.endpoints} |
+                           {k for row in session.current.values() for k in row})
         self.outlines = {k: box(session.bones[k]) for k in self.keys}
 
     def draw(self, session, lines, highlight, labels, markers):
@@ -35,14 +36,15 @@ class Display:
             if highlight and total > 0:
                 bones.append(rt.Array(self.outlines[key], rt.Color(170, 241, 69),
                                       bone.transform.row4, '  ' + str(bone.name) if labels else ''))
-            if lines and single:
+            if lines and single and session.vertices:
                 vertex = session.vertices[session.ids[0]]
                 text = f'   {bone.name}  {weight:.1%}' if labels else ''
                 rays.append(rt.Array(rt.Point3(*session.points[0]), rt.Point3(*vertex.endpoints[key]),
                                      rt.Color(*color(weight)), text))
         if markers:
             for i, p in zip(session.ids, session.points):
-                (limited if i in session.clamped else free).append(rt.Point3(*p))
-        rt.LXDragData = rt.Array(rt.Array(*rays), rt.Array(*bones), rt.Array(*free), rt.Array(*limited))
+                (limited if i in session.clamped else free).extend(p)
+        rt.LXDragData = rt.Array(rt.Array(*rays), rt.Array(*bones), rt.LXDragMarkers(rt.Array(*free)),
+                                 rt.LXDragMarkers(rt.Array(*limited)))
         rt.setNeedsRedraw()
         return totals

@@ -4,6 +4,46 @@ import random
 import unittest
 
 from drag_weights.solver import Projection, basis, blend, dot, sub
+from drag_weights.weights import average, hit_axis
+
+
+class EnvelopeControlsTests(unittest.TestCase):
+    def test_mean_uses_zero_for_absent_bones_and_preserves_source(self):
+        source = {4: {1: .2, 2: .8}, 5: {2: .4, 7: .6}}
+        result = average(source, set(), 3)
+        self.assertEqual(set(result), {4, 5})
+        for row in result.values():
+            self.assertAlmostEqual(row[1], .1)
+            self.assertAlmostEqual(row[2], .6)
+            self.assertAlmostEqual(row[7], .3)
+        self.assertNotIn(7, source[4])
+        self.assertIsNot(result[4], result[5])
+
+    def test_locked_mass_is_kept_per_vertex(self):
+        result = average({4: {2: .6, 3: .4}, 5: {2: .2, 1: .8}}, {2}, 3)
+        self.assertEqual(result[4][2], .6)
+        self.assertEqual(result[5][2], .2)
+        for row in result.values():
+            self.assertAlmostEqual(sum(row.values()), 1)
+            self.assertAlmostEqual(row[1], 2 * row[3])
+
+    def test_average_rejects_partial_or_lossy_edits(self):
+        with self.assertRaises(ValueError):
+            average({1: {3: 1}}, set(), 2)
+        with self.assertRaises(ValueError):
+            average({1: {2: 1}, 3: {1: 1}}, set(), 1)
+        with self.assertRaises(ValueError):
+            average({1: {2: 1}, 3: {1: 1}}, {1, 2}, 3)
+
+    def test_screen_center_axes_and_free_selection(self):
+        tips = [(180, 100), (100, 20), (100, 100)]
+        def hit(x, y):
+            return hit_axis((x, y), (100, 100), tips)
+        self.assertEqual(hit(102, 101), 'screen')
+        self.assertEqual(hit(170, 102), 0)
+        self.assertEqual(hit(99, 45), 1)
+        self.assertIsNone(hit(150, 150))
+        self.assertIsNone(hit(60, 100))
 
 
 class MappingTests(unittest.TestCase):

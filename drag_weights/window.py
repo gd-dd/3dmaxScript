@@ -8,30 +8,30 @@ import qtmax
 from pymxs import runtime as rt
 from PySide6.QtCore import Qt, QTimer, QRectF
 from PySide6.QtGui import QColor, QIcon, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFrame, QHBoxLayout, QHeaderView,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QDockWidget, QFrame, QHBoxLayout, QHeaderView,
                                QLabel, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyledItemDelegate, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 from shiboken6 import isValid
 
 from rig.theme import STYLE, apply_popup_palette
 from .display import Display, color
-from .handle import MoveHandle
-from .skin import History, Session
+from .handle import Axes, MoveHandle
+from .skin import Session
+from .solver import blend
 
 ROOT = Path(__file__).resolve().parents[1]
 _window = None
-_history = None
+_copied = 0
 
 STYLE_EXTRA = """
 QLabel#title { color:#365a1a; font-size:18px; font-weight:700; }
 QLabel#heading { font-size:13px; font-weight:600; color:#365a1a; }
 QLabel#muted { color:#697662; }
 QFrame#card { background-color:#f3f8ec; border-radius:9px; }
-QPushButton#primary { background:#527d23; color:white; border:1px solid #527d23;
-                      font-size:14px; font-weight:600; padding:10px; }
-QPushButton#primary:hover { background:#436e1b; }
-QPushButton#primary:disabled { background:#e9efdf; color:#718462; border-color:#dde7d3; }
-QPushButton#primary:checked { background:#fff; color:#507522; }
+QPushButton#weight { padding:5px 2px; font-weight:600; color:#385920; background-color:#f4f8ed; }
+QPushButton#weight:hover { background-color:#e1efc9; }
+QPushButton#weight:disabled { color:#858d7e; background-color:#fafbf8; }
+QDoubleSpinBox { padding:5px 3px; }
 QPushButton { padding:6px 9px; }
 QTreeWidget::item { padding:6px 3px; }
 QHeaderView::section { background:#f1f6e9; border:none; padding:6px; }
@@ -90,11 +90,12 @@ class WeightBar(QStyledItemDelegate):
 class WeightWindow(QDockWidget):
     def __init__(self, parent):
         super().__init__('LX · 拖点权重映射', parent)
+        self.host = parent
         self.setObjectName('LXDragWeightsDock')
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowIcon(QIcon(str(ROOT / '.lxtool/icon.png')))
-        self.setMinimumWidth(354)
+        self.setMinimumWidth(378)
         self.setStyleSheet(STYLE + STYLE_EXTRA)
         self.session = self.handle = self.display = None
         self.busy = self.refresh_needed = False
@@ -111,7 +112,7 @@ class WeightWindow(QDockWidget):
         layout = QVBoxLayout(content)
         scroll.setWidget(content)
         layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
         header = row(layout)
         logo = label('')
         logo.setPixmap(QPixmap(str(ROOT / '.lxtool/icon.png')).scaled(
@@ -130,17 +131,21 @@ class WeightWindow(QDockWidget):
         self.summary = label('在修改面板选中 Skin，再读取模型。', 'muted')
         info.addWidget(self.summary)
         layout.addWidget(card)
-        actions = row(layout)
-        self.start = self.button(actions, '开始拖动', self.toggle)
-        self.start.setObjectName('primary')
-        self.start.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.start.setEnabled(False)
-        self.cancel_button = self.button(actions, '还原本轮', self.cancel)
-        self.cancel_button.setToolTip('还原从本次点击“开始拖动”以来的全部拖动。')
+        opts = row(layout)
+        self.enabled_axes = QCheckBox('视口拖点轴')
+        self.enabled_axes.setChecked(True)
+        self.enabled_axes.toggled.connect(lambda: self.run(self.rebuild_axes))
+        opts.addWidget(self.enabled_axes)
+        self.shading = QCheckBox('保持权重着色')
+        self.shading.setChecked(True)
+        self.shading.setToolTip('开启时保持 Skin 权重着色，关闭后恢复 Max 原有设置。')
+        self.shading.toggled.connect(lambda: self.run(self.apply_shading))
+        opts.addWidget(self.shading)
+        self.cancel_button = self.button(opts, '还原本轮', self.cancel)
+        self.cancel_button.setToolTip('还原从选中当前这组顶点以来的拖动。')
         self.cancel_button.setEnabled(False)
-        self.quick = QCheckBox('选点后自动进入拖动')
-        self.quick.setToolTip('完成一次点选或框选后直接显示移动轴。需要多次追加选点时可关闭。')
-        layout.addWidget(self.quick)
+
+
         coords = row(layout)
         coords.addWidget(label('移动坐标', 'heading'))
         self.mode = QComboBox()
@@ -156,6 +161,71 @@ class WeightWindow(QDockWidget):
         self.center_info = label('', 'muted')
         self.center_info.hide()
         layout.addWidget(self.center_info)
+        values = row(layout)
+        self.offsets = []
+        for axis in 'XYZ':
+            value = QDoubleSpinBox()
+            value.setRange(-1e7, 1e7)
+            value.setDecimals(3)
+            value.setPrefix(axis+' ')
+            value.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            value.setMinimumWidth(0)
+            value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            values.addWidget(value, 1)
+            self.offsets.append(value)
+        self.nudge = self.button(values, '位移', self.offset)
+        self.nudge.setEnabled(False)
+        self.nudge.setToolTip('按当前坐标轴输入相对位移，回车后点击位移。')
+        self.controls = {}
+        def control(line, caption, name, action):
+            button = self.button(line, caption, action)
+            button.setObjectName('weight')
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button.setEnabled(False)
+            self.controls[name] = button
+        selects = row(layout)
+        for caption, command in [('收缩','shrinkSelection'),('扩大','growSelection'),
+                                 ('环','ringSelection'),('循环','loopSelection')]:
+            control(selects,caption,command,lambda cmd=command:self.weight_command(cmd))
+        snaps = row(layout)
+        for caption in ['0','0.1','0.25','0.5','0.75','0.9','1']:
+            control(snaps,caption,caption,lambda x=float(caption):self.weight_command('setWeight',x))
+        def spinner(line, value, maximum, decimals=2):
+            f = QDoubleSpinBox()
+            f.setDecimals(decimals)
+            f.setRange(0,maximum)
+            f.setSingleStep(.05)
+            f.setValue(value)
+            f.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            f.setMinimumWidth(76)
+            line.addWidget(f,1)
+            return f
+        self.factors = {}
+        for caption, command, value, limit in [('设置权重','setWeight',.5,1.),('缩放权重','scaleWeight',.95,100.)]:
+            line = row(layout)
+            control(line,caption,command,lambda cmd=command:self.weight_command(cmd,self.factors[cmd].value()))
+            self.factors[command] = spinner(line,value,limit)
+            self.controls[command].setMinimumWidth(90)
+            for name,step in [('+',.05),('−',-.05)]:
+                op = 'addWeight' if command=='setWeight' else 'scaleWeight'
+                amount = step if command=='setWeight' else 1.+step
+                control(line,name,command+name,lambda cmd=op,x=amount:self.weight_command(cmd,x))
+                self.controls[command+name].setMinimumWidth(44)
+                self.controls[command+name].setToolTip(('增加' if step>0 else '减少')+(' 0.05' if command=='setWeight' else ' 5%'))
+        clipboard = row(layout)
+        for caption, command in [('复制','copyWeights'),('粘贴','pasteWeights'),('粘贴姿态','pasteWeightsByPos'),('混合','blendSelected')]:
+            control(clipboard,caption,command,lambda cmd=command:self.weight_command(cmd))
+        self.controls['pasteWeightsByPos'].setToolTip('按顶点位置与公差匹配 Max 权重工具的复制缓冲区。')
+        blend = row(layout)
+        blend.addWidget(label('粘贴姿态公差'))
+        self.tolerance = spinner(blend,.1,1e6,3)
+        control(blend,'平均选中权重','average',lambda:self.weight_command('average'))
+        self.controls['average'].setMinimumWidth(114)
+        self.controls['average'].setToolTip('把各影响的选区均值应用到每个选中点。保留锁定权重。')
+        self.counters = label('复制缓冲区  0   ·   选中顶点  0','muted')
+        layout.addWidget(self.counters)
+
+
         self.influence_title = label('影响骨骼', 'heading')
         layout.addWidget(self.influence_title)
         self.tree = QTreeWidget()
@@ -212,10 +282,12 @@ class WeightWindow(QDockWidget):
         layout.addWidget(self.notice)
         apply_popup_palette(self)
         qtmax.DisableMaxAcceleratorsOnFocus(self, True)
+        self.saved_shading = None
+        self.axes = Axes(self)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self.tick)
-        self.timer.start(100)
+        self.timer.start(40)
 
     def button(self, layout, text, action):
         b = QPushButton(text)
@@ -237,7 +309,7 @@ class WeightWindow(QDockWidget):
         except Exception as exc:
             traceback.print_exc()
             try:
-                self.stop()
+                self.abort_drag()
             finally:
                 self.message(str(exc), True)
         finally:
@@ -264,11 +336,14 @@ class WeightWindow(QDockWidget):
         self.reset_model()
         self.original = (obj, skin, rt.subObjectLevel, skin.filter_vertices)
         with pymxs.undo(False):
-            rt.execute('max modify mode')
-            rt.modPanel.setCurrentObject(skin)
+            if rt.modPanel.getCurrentObject() != skin:
+                rt.execute('max modify mode')
+                rt.modPanel.setCurrentObject(skin)
             skin.filter_vertices = True
-            rt.subObjectLevel = 1
-        self.session = Session(obj, skin, _history)
+            if rt.subObjectLevel != 1:
+                rt.subObjectLevel = 1
+        self.session = Session(obj, skin)
+        self.apply_shading()
         self.model.setText(f'{obj.name}   /   {skin.name}')
         self.model.setToolTip(self.model.text())
         self.populate_bones()
@@ -284,53 +359,135 @@ class WeightWindow(QDockWidget):
             combo.setCurrentIndex(max(0, combo.findData(previous)))
             combo.blockSignals(False)
 
-    def read(self):
+    def apply_shading(self):
+        if not self.session:
+            return
+        skin = self.session.skin
+        if self.shading.isChecked():
+            if self.saved_shading is None:
+                self.saved_shading = bool(skin.shadeweights)
+            desired = True
+        elif self.saved_shading is not None:
+            desired, self.saved_shading = self.saved_shading, None
+        else:
+            return
+        with pymxs.undo(False), pymxs.animate(False):
+            if skin.shadeweights != desired:
+                skin.shadeweights = desired
+                rt.setNeedsRedraw()
+
+    def count_selection(self):
+        n = len(self.session.ids) if self.session else 0
+        self.counters.setText(f'复制缓冲区  {_copied} 个顶点    ·    选中  {n} 个顶点')
+
+    def read(self, selection=None):
         s = self.session
-        selection = tuple(int(i) for i in rt.skinOps.getSelectedVertices(s.skin))
+        if not s:
+            return
+        if selection is None:
+            selection = tuple(int(i) for i in rt.skinOps.getSelectedVertices(s.skin))
         if selection != self.last_selection:
             self.extra.clear()
         self.last_selection = selection
         self.clear_view()
-        s.prepare(self.last_selection, self.extra)
-        if not s.vertices:
+        s.prepare(selection, self.extra)
+        self.count_selection()
+        if not s.ids:
             self.summary.setText('等待选择顶点')
-            self.message('在 Skin 中点选或框选顶点，按选择数量切换单点和多点。')
+            self.message('直接在编辑封套中点选或框选，Ctrl 加选，Alt 减选。')
             return
         self.display = Display(s)
         single = len(s.ids) == 1
-        self.options[0].setEnabled(single)
-        self.tree.headerItem().setText(1, '权重' if single else '平均权重')
-        self.influence_title.setText('影响骨骼' if single else '影响骨骼并集')
-        for key in self.display.keys:
-            name = str(s.bones[key].name) + ('  · 锁定' if key in s.locked else '')
-            item = QTreeWidgetItem(self.tree, [name, '', ''])
-            item.setToolTip(0, name)
-            item.setData(0, Qt.ItemDataRole.UserRole, key)
-            self.items[key] = item
-        if self.items:
-            self.tree.setCurrentItem(next(iter(self.items.values())))
-        self.start.setEnabled(True)
+        self.options[0].setEnabled(single and bool(s.vertices))
+        self.tree.headerItem().setText(1, '权重' if single else '首点权重')
+        self.tree.headerItem().setText(2, '占比' if single else '选区均值')
+        self.influence_title.setText('影响骨骼' if single else f'影响骨骼并集   ·   首点 #{s.ids[0]}')
+        self.tree.blockSignals(True)
+        try:
+            for key in self.display.keys:
+                name = str(s.bones[key].name) + ('  · 锁定' if key in s.locked else '')
+                item = QTreeWidgetItem(self.tree, [name, '', ''])
+                item.setToolTip(0, name)
+                item.setData(0, Qt.ItemDataRole.UserRole, key)
+                self.items[key] = item
+        finally:
+            self.tree.blockSignals(False)
+        self.sync_bone()
+        for name, button in self.controls.items():
+            button.setEnabled(not (single and name in ('average','ringSelection','loopSelection')))
         self.add_button.setEnabled(True)
         self.scene_button.setEnabled(True)
+        self.rebuild_axes()
         self.draw()
-        if all(v.projection is None or v.projection.scale2 < 1e-16 for v in s.vertices.values()):
+        if s.drag_error:
+            self.message(s.drag_error, True)
+        elif all(v.projection is None or v.projection.scale2 < 1e-16 for v in s.vertices.values()):
             self.message('当前姿势下可达位置重合。请弯曲关节、切到动作帧或添加影响。', True)
         else:
-            self.message('点击“开始拖动”，用移动轴、吸附或坐标输入调整。')
+            self.message('拖动彩色轴、平面或中心圆点。松手后直接换点，右键取消拖动。')
+
+    def current_selection(self):
+        s = self.session
+        if not s or rt.modPanel.getCurrentObject()!=s.skin or rt.subObjectLevel!=1:
+            raise ValueError('请先进入 Skin 编辑封套。')
+        selection = tuple(rt.skinOps.getSelectedVertices(s.skin))
+        if selection != self.last_selection or self.refresh_needed:
+            self.refresh_needed = False
+            self.read(selection)
+        if not selection:
+            raise ValueError('请先选择 Skin 顶点。')
+        return s
+
+    def weight_command(self, command, *args):
+        global _copied
+        s = self.current_selection()
+        if command in ('shrinkSelection','growSelection','loopSelection','ringSelection'):
+            getattr(rt.skinOps, command)(s.skin)
+        elif command == 'copyWeights':
+            if rt.skinOps.copyWeights(s.skin) is False:
+                raise ValueError('Skin 复制失败。')
+            _copied = len(s.ids)
+            self.count_selection()
+            self.message(f'已复制 {_copied} 个顶点的权重。')
+            return
+        elif command == 'average':
+            s.average()
+        else:
+            if command == 'pasteWeightsByPos':
+                args = (self.tolerance.value(),)
+            s.native(command, *args)
+        self.read()
+        if command == 'average':
+            self.message('已按选区平均权重，可用 Ctrl+Z 撤销。')
 
     def clear_view(self):
+        self.stop()
         rt.LXDragData = None
         rt.LXDragStopWatch()
         self.display = None
         self.items = {}
         self.tree.clear()
-        for button in (self.start, self.scene_button, self.add_button, self.remove_button):
+        for button in (*self.controls.values(), self.scene_button, self.add_button, self.remove_button):
             button.setEnabled(False)
         rt.setNeedsRedraw()
+
+    def sync_bone(self):
+        active = int(rt.skinOps.getSelectedBone(self.session.skin) or 0)
+        item = self.items.get(active)
+        if self.tree.currentItem() != item:
+            self.tree.blockSignals(True)
+            try:
+                self.tree.setCurrentItem(item)
+            finally:
+                self.tree.blockSignals(False)
+        self.remove_button.setEnabled(bool(item and active not in self.session.locked))
 
     def tree_choice(self, item, previous):
         key = item.data(0, Qt.ItemDataRole.UserRole) if item else None
         self.remove_button.setEnabled(bool(key and self.session and key not in self.session.locked))
+        if key and self.session and not self.busy:
+            self.run(lambda: rt.skinOps.selectBone(self.session.skin, key))
+
 
     def aim(self, item, column):
         self.direction.setCurrentIndex(self.direction.findData(item.data(0, Qt.ItemDataRole.UserRole)))
@@ -351,8 +508,8 @@ class WeightWindow(QDockWidget):
         self.direction.setVisible(directional)
         self.center_info.setVisible(directional)
         self.update_center()
-        if self.handle and not self.busy:
-            self.run(lambda: self.handle.align(self.mode.currentData(), self.direction_node()))
+        if self.display and not self.busy:
+            self.run(self.rebuild_axes)
 
     def update_center(self):
         choice = str(rt.getCoordCenter())
@@ -361,9 +518,13 @@ class WeightWindow(QDockWidget):
                                   'system': 'Max 变换坐标中心 · 共用移动轴'}.get(choice, choice))
 
     def edit(self, bone, remove=False):
+        s = self.current_selection()
         self.stop()
-        s = self.session
-        key = s.edit(bone, remove, self.amount.value() / 100.)
+        try:
+            key = s.edit(bone, remove, self.amount.value() / 100.)
+        except Exception:
+            self.refresh_needed = True
+            raise
         self.populate_bones()
         if remove:
             self.extra.discard(key)
@@ -371,7 +532,8 @@ class WeightWindow(QDockWidget):
             self.extra.add(key)
         self.read()
         if key in self.items:
-            self.tree.setCurrentItem(self.items[key])
+            rt.skinOps.selectBone(s.skin, key)
+            self.sync_bone()
         self.message('已从选中点剔除影响。' if remove else '已加入选中点，可拖动调整。')
 
     def add_bone(self):
@@ -385,68 +547,110 @@ class WeightWindow(QDockWidget):
         bone = rt.pickObject(message='拾取一根骨骼或辅助节点，右键取消。')
         if bone is not None and rt.isValidNode(bone):
             self.edit(bone)
+        else:
+            self.rebuild_axes()
 
     def remove(self):
         item = self.tree.currentItem()
         if item:
             self.edit(self.session.bones[item.data(0, Qt.ItemDataRole.UserRole)], True)
 
-    def toggle(self):
-        if self.handle:
-            self.stop()
-            self.message('已返回 Skin。点选或框选下一组顶点。')
-            return
+    def rebuild_axes(self):
+        self.stop()
         s = self.session
-        if not self.display:
-            raise ValueError('请先选择 Skin 顶点。')
-        s.check()
-        if tuple(rt.skinOps.getSelectedVertices(s.skin)) != s.ids or rt.LXDragPoseDirty:
-            self.read()
-        if not s.vertices:
+        if not s or not self.enabled_axes.isChecked() or not s.vertices:
             return
         self.handle = MoveHandle(s, self.mode.currentData(), self.direction_node())
-        self.start.setText('返回选点')
-        self.timer.start(16)
-        self.cancel_button.setEnabled(True)
-        self.message('原生移动与吸附已就绪。橙框表示目标超出可达范围，拖动中右键取消。')
+        self.nudge.setEnabled(True)
+        self.axes.sync()
+
+    def begin_drag(self, axis, xy):
+        h = self.handle
+        s = self.current_selection()
+        if not h or h is not self.handle or rt.LXDragPoseDirty:
+            return
+        h.align(self.mode.currentData(), self.direction_node())
+        h.press(axis, xy)
+        self.axes.pressed = True
+        self.axes.hot = axis
+        self.axes.update()
+
+    def drag(self, xy, final):
+        if not self.handle or not self.axes.pressed:
+            return
+        if rt.LXDragPoseDirty or self.axes.hwnd != int(rt.viewport.getHWnd()):
+            self.abort_drag()
+            return
+        moved = self.handle.move(xy, final)
+        if final:
+            self.axes.pressed = False
+            self.finish_drag()
+        elif moved:
+            self.axes.follow()
+            self.draw()
+            rt.redrawViews()
+
+    def finish_drag(self):
+        if self.session.active:
+            self.session.finish()
+            self.cancel_button.setEnabled(True)
+        self.handle.align(self.mode.currentData(),self.direction_node())
         self.draw()
+        self.axes.sync()
+
+    def offset(self):
+        s = self.current_selection()
+        if not self.handle:
+            return
+        self.handle.align(self.mode.currentData(),self.direction_node())
+        delta = blend(self.handle.frame, (f.value() for f in self.offsets))
+        s.preview(self.handle.deltas(delta))
+        self.finish_drag()
+        for f in self.offsets:
+            f.setValue(0.)
+
+    def abort_drag(self):
+        self.axes.pressed = False
+        if self.session and self.session.active:
+            self.session.cancel()
+            self.draw()
+            if self.handle:
+                self.axes.sync()
 
     def cancel(self):
+        self.abort_drag()
         if self.handle:
-            self.session.cancel()
-            self.session.revert(self.handle.initial)
-            self.handle.align(self.mode.currentData(), self.direction_node())
-            self.draw()
+            self.session.commit(self.handle.initial, 'LX 还原本轮拖动')
+            self.read()
             self.message('已还原本轮拖动。')
 
-    def stop(self, restore_selection=True):
-        if self.handle:
-            handle, self.handle = self.handle, None
-            try:
-                self.session.cancel()
-            finally:
-                handle.close(restore_selection)
-                self.timer.start(100)
-                self.cancel_button.setEnabled(False)
-                self.start.setText('开始拖动')
-                if restore_selection and self.display:
-                    self.draw()
+    def stop(self):
+        self.axes.hide()
+        self.cancel_button.setEnabled(False)
+        self.nudge.setEnabled(False)
+        self.handle = None
+        self.abort_drag()
 
-    def reset_model(self):
+    def reset_model(self, restore=True):
         self.stop()
         if self.original:
             obj, skin, level, vertex_filter = self.original
             self.original = None
             if rt.isValidNode(obj) and skin in list(obj.modifiers):
-                with pymxs.undo(False):
+                with pymxs.undo(False), pymxs.animate(False):
+                    if self.saved_shading is not None:
+                        skin.shadeweights = self.saved_shading
                     skin.filter_vertices = vertex_filter
-                    if rt.modPanel.getCurrentObject() == skin and level is not None:
+                    if restore and rt.modPanel.getCurrentObject() == skin and level is not None:
                         rt.subObjectLevel = level
+        self.saved_shading = None
         self.session = None
         self.last_selection = None
         self.clear_view()
+        self.count_selection()
         self.model.setText('选择带 Skin 的模型')
         self.summary.setText('在修改面板选中 Skin，再读取模型。')
+
 
     def refresh_draw(self):
         if not self.busy:
@@ -464,7 +668,9 @@ class WeightWindow(QDockWidget):
         for key, total in totals.items():
             w = total / len(s.ids)
             item = self.items[key]
-            item.setText(1, f'{w:.2%}')
+            first = s.current[s.ids[0]].get(key, 0.)
+            item.setText(1, f'{first:.2%}')
+            item.setToolTip(2, f'选区平均权重 {w:.3%}')
             item.setData(2, Qt.ItemDataRole.UserRole, w)
         mode = f'单点  #{s.ids[0]}' if len(s.ids) == 1 else f'多点  {len(s.ids)} 个'
         count = sum(t > 0 for t in totals.values())
@@ -477,63 +683,54 @@ class WeightWindow(QDockWidget):
 
     def poll(self):
         s = self.session
-        holding = bool(rt.theHold.Holding() or rt.mouse.buttonStates[0])
+        if self.axes.pressed:
+            if (not rt.isValidNode(s.obj) or rt.modPanel.getCurrentObject() != s.skin or
+                    self.refresh_needed or rt.subObjectLevel != 1):
+                self.abort_drag()
+            return
+        if rt.theHold.Holding() or rt.mouse.buttonStates[0]:
+            return
+        if (not rt.isValidNode(s.obj) or rt.modPanel.getCurrentObject() != s.skin
+                or rt.subObjectLevel != 1 or list(rt.selection) != [s.obj]):
+            self.reset_model(restore=False)
+            return
+        if self.shading.isChecked() and not s.skin.shadeweights:
+            self.apply_shading()
         if self.refresh_needed:
-            if not holding:
-                self.refresh_needed = False
-                self.stop()
-                if rt.isValidNode(s.obj) and rt.modPanel.getCurrentObject() == s.skin:
-                    self.bind()
-                else:
-                    self.reset_model()
-            return
-        if not rt.isValidNode(s.obj) or s.skin not in list(s.obj.modifiers):
-            self.reset_model()
-            return
-        if self.handle:
-            if not rt.isValidNode(self.handle.node) or list(rt.selection) != [self.handle.node]:
-                if not holding:
-                    self.stop(False)
-                    self.reset_model()
-                return
-            if rt.LXDragPoseDirty or str(rt.currentTime) != s.frame:
-                self.stop()
-                self.read()
-                return
-            if self.handle.update(holding, self.mode.currentData(), self.direction_node()):
-                self.draw()
-            if self.center_info.isVisible() and time.monotonic() - self.last_poll > .25:
-                self.update_center()
-                self.last_poll = time.monotonic()
-            return
-        if holding:
-            return
-        if rt.modPanel.getCurrentObject() != s.skin or list(rt.selection) != [s.obj]:
-            self.reset_model()
+            self.refresh_needed = False
+            self.session = Session(s.obj, s.skin)
+            self.populate_bones()
+            self.extra.clear()
+            self.read()
             return
         ids = tuple(rt.skinOps.getSelectedVertices(s.skin))
-        if ids != self.last_selection:
-            self.read()
-            if self.quick.isChecked() and self.display:
-                self.toggle()
-        elif self.display and (rt.LXDragPoseDirty or str(rt.currentTime) != s.frame):
-            self.read()
+        if ids != self.last_selection or (self.display and (rt.LXDragPoseDirty or str(rt.currentTime) != s.frame)):
+            self.read(ids)
+        elif self.handle:
+            self.axes.sync()
+        now = time.monotonic()
+        if self.display and now - self.last_poll > .15:
+            self.last_poll = now
+            self.sync_bone()
+            if self.center_info.isVisible():
+                self.update_center()
+            if self.handle and self.mode.currentData()=='max':
+                self.handle.align('max',None)
 
     def keyPressEvent(self, event):
-        if event.key() != Qt.Key.Key_Escape:
-            return super().keyPressEvent(event)
-        event.accept()
-        if self.handle:
-            self.run(self.stop)
+        if event.key() == Qt.Key.Key_Escape and self.axes.pressed:
+            self.run(self.abort_drag)
+            event.accept()
         else:
-            self.close()
+            super().keyPressEvent(event)
 
     def closeEvent(self, event):
         global _window
+        self.timer.stop()
         try:
             self.reset_model()
         finally:
-            self.timer.stop()
+            rt.callbacks.removeScripts(id=rt.Name('LXDragMapping'))
             rt.LXDragStopWatch()
             rt.unregisterRedrawViewsCallback(rt.LXDragDraw)
             rt.redrawViews()
@@ -541,36 +738,25 @@ class WeightWindow(QDockWidget):
             super().closeEvent(event)
 
 
-def native_preview():
-    if _window and _window.handle and not _window.busy:
-        _window.tick()
-
-
 def scene_event(event):
-    global _history
+    if not _window:
+        return
     if event in ('sceneUndo', 'sceneRedo'):
-        if _history:
-            _history.restore()
-        if _window:
-            _window.refresh_needed = True
+        # Skin owns the restore record. Do not run any UI or SkinOps in the hold.
+        _window.refresh_needed = True
     elif event == 'filePreSave':
-        if _window:
-            _window.stop()
+        _window.abort_drag()
     else:
-        if _window:
-            _window.close()
-        _history = None
+        _window.close()
 
 
 def show():
-    global _window, _history
+    global _window
     if _window and isValid(_window):
         _window.show()
         _window.raise_()
         return
     rt.fileIn(str(ROOT / 'drag_weights/viewport.ms'), quiet=True)
-    if _history is None:
-        _history = History()
     tag = rt.Name('LXDragMapping')
     rt.callbacks.removeScripts(id=tag)
     for event in ('sceneUndo', 'sceneRedo', 'filePreSave', 'filePreOpen', 'systemPreNew', 'systemPreReset'):
@@ -581,7 +767,7 @@ def show():
     main.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, _window)
     _window.setFloating(True)
     bounds = main.screen().availableGeometry()
-    _window.resize(402, min(700, max(360, bounds.height() - 72)))
+    _window.resize(424, min(910, max(360, bounds.height() - 72)))
     frame = main.frameGeometry()
     x = min(bounds.right() - _window.width() - 12, frame.right() - _window.width() - 40)
     y = min(bounds.bottom() - _window.height() - 12, frame.top() + 100)

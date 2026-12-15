@@ -1,4 +1,4 @@
-"""Skin I/O and undo for the native move handle. Vertex and bone IDs are 1-based."""
+"""Skin I/O and native edit-envelope undo. Vertex and bone IDs are 1-based."""
 from contextlib import contextmanager
 import json
 import math
@@ -53,7 +53,9 @@ def write(skin, changes, verify=False):
     for vertex, row in changes.items():
         if not row or abs(sum(row.values()) - 1) > 2e-5 or not all(0 <= v <= 1.00001 for v in row.values()):
             raise ValueError(f'顶点 {vertex} 的权重无法归一化。')
-        batch.append(rt.Array(vertex, rt.Array(*row), rt.Array(*row.values())))
+        batch.extend((vertex, len(row)))
+        batch.extend(row)
+        batch.extend(row.values())
     rt.LXDragWrite(skin, rt.Array(*batch))
     if verify:
         rt.completeRedraw()
@@ -79,63 +81,32 @@ def transaction(title):
         raise error
 
 
-class History:
-    """SkinOps writes lack restore objects. Track sparse edits with a detached
-    animatable float so native undo also works after the window has closed.
-    """
-    def __init__(self):
-        self.track = rt.bezier_float()
-        with pymxs.undo(False), pymxs.animate(False):
-            self.track.value = 0.
-        self.cursor = 0
-        self.edits = []
-
-    def record(self, session, before, after):
-        with pymxs.animate(False):
-            self.track.value = float(self.cursor + 1)
-        identity = {k: int(rt.getHandleByAnim(v)) for k, v in session.bones.items()}
-        self.edits[self.cursor:] = [(session.obj, session.skin, session.count, identity, before, after)]
-        self.cursor += 1
-
-    def restore(self):
-        target = int(round(self.track.value))
-        while target != self.cursor:
-            redo = target > self.cursor
-            index = self.cursor if redo else self.cursor - 1
-            obj, skin, count, identity, before, after = self.edits[index]
-            self.cursor += 1 if redo else -1
-            if not rt.isValidNode(obj) or skin not in list(obj.modifiers):
-                continue
-            if rt.skinOps.getNumberVertices(skin) != count:
-                continue
-            current = {int(rt.getHandleByAnim(b)): k for k, b in bones(skin).items()}
-            patch = after if redo else before
-            if any(identity[k] not in current for row in patch.values() for k in row):
-                continue
-            remapped = {i: {current[identity[k]]: w for k, w in row.items()} for i, row in patch.items()}
-            with pymxs.undo(False):
-                write(skin, remapped, verify=True)
-        rt.redrawViews()
+def remember(skin):
+    # ReplaceVertexWeights alone doesn't put a restore record on the Max hold.
+    # A zero increment asks Skin to capture the selected weights. Redo then
+    # captures the completed batch, with no Python references in Max history.
+    if not rt.theHold.Holding() or rt.modPanel.getCurrentObject() != skin or rt.subObjectLevel != 1:
+        raise ValueError('请在 Skin 的编辑封套模式下操作。')
+    if not rt.skinOps.addWeight(skin, 0.):
+        raise RuntimeError('Skin 未能创建撤销记录，已停止。')
 
 
-def bind_samples(obj, influences, supports, weights, starts):
-    """Fast path for an unmodified base mesh. Check it against evaluated Skin.
+def bind_samples(obj, skin, influences, supports, weights, starts):
+    """Compute unit influences without changing the modifier panel or selection.
 
     Object offsets, special stretch controllers, or an upstream modifier can
-    change the bind calculation. Use the host probe whenever it disagrees.
+    change the bind calculation. Reject unverified transformations before moving any points.
     """
-    if len(obj.modifiers) != 1 or any(len(weights[i]) != len(keys) for i, keys in supports.items()):
-        return None
     base = obj.baseObject
     kind = str(rt.classOf(base)).lower()
-    if kind not in ('editable_mesh', 'editable_poly'):
-        return None
     try:
-        if kind == 'editable_poly':
-            get = rt.polyOp.getVert
-        else:
-            base = base.mesh
-            get = rt.getVert
+        stacked = len(obj.modifiers) > 1 and obj.modifiers[0] == skin
+        if not stacked:
+            if kind == 'editable_poly':
+                get = rt.polyOp.getVert
+            else:
+                base = base.mesh
+                get = rt.getVert
         bind = rt.skinUtils.getMeshBindTM(obj)
         transforms = {}
         for k in {key for keys in supports.values() for key in keys}:
@@ -143,52 +114,28 @@ def bind_samples(obj, influences, supports, weights, starts):
             transforms[k] = bind * rt.inverse(rt.skinUtils.getBoneBindTM(obj, bone)) * bone.objectTransform
         samples = {}
         for (i, keys), expected in zip(supports.items(), starts):
-            p = get(base, i)
-            poses = {k: vec(p * transforms[k]) for k in keys}
             row = weights[i]
+            if stacked:
+                # Recover Skin's input point after upstream modifiers from the
+                # weighted affine transform, without switching out of envelopes.
+                axes = []
+                for attr in ('row1', 'row2', 'row3', 'row4'):
+                    axis = blend((vec(getattr(transforms[k], attr)) for k in row), row.values())
+                    axes.append(rt.Point3(*axis))
+                mixed = rt.Matrix3(*axes)
+                if abs(rt.dot(axes[0],rt.cross(axes[1],axes[2]))) < 1e-8:
+                    return None
+                p = rt.Point3(*expected) * rt.inverse(mixed)
+            else:
+                p = get(base, i)
+            poses = {k: vec(p * transforms[k]) for k in keys}
             predicted = blend((poses[k] for k in row), row.values())
-            if math.dist(predicted, expected) > max(1e-5, 5e-7 * math.dist(expected, (0, 0, 0))):
+            if math.dist(predicted, expected) > max(1e-4, 5e-6 * math.dist(expected, (0, 0, 0))):
                 return None
             samples[i] = poses
         return samples
     except (RuntimeError, AttributeError, TypeError):
         return None
-
-
-def sample(obj, skin, ids, supports, count):
-    # Each pass probes one influence per vertex on a private copy. Cost scales
-    # with the widest row, not with the number of bones in the whole skeleton.
-    samples = {i: {} for i in ids}
-    index = list(obj.modifiers).index(skin)
-    level = rt.subObjectLevel
-    pinned = rt.modPanel.getPinStack()
-    with pymxs.undo(False), pymxs.animate(False), pymxs.redraw(False):
-        scratch = rt.copy(obj)
-        try:
-            other = scratch.modifiers[index]
-            rt.subObjectLevel = 0
-            if pinned:
-                rt.modPanel.setPinStack(False)
-            rt.select(scratch)
-            rt.modPanel.setCurrentObject(other)
-            positions(scratch, ids, count)
-            if other == skin or bones(other) != bones(skin):
-                raise ValueError('无法建立独立的 Skin 采样副本。')
-            for j in range(max(len(s) for s in supports.values())):
-                batch = {i: {keys[j]: 1.} for i, keys in supports.items() if j < len(keys)}
-                write(other, batch)
-                for i, p in zip(batch, positions(scratch, batch, count)):
-                    samples[i][supports[i][j]] = p
-        finally:
-            rt.delete(scratch)
-            rt.select(obj)
-            rt.modPanel.setCurrentObject(skin)
-            if pinned:
-                rt.modPanel.setPinStack(True)
-            if level:
-                rt.subObjectLevel = level
-            rt.skinOps.selectVertices(skin, rt.Array(*ids))
-    return samples
 
 
 class Vertex:
@@ -219,10 +166,9 @@ class Vertex:
 
 
 class Session:
-    def __init__(self, obj, skin, history):
+    def __init__(self, obj, skin):
         self.obj = obj
         self.skin = skin
-        self.history = history
         self.count = int(rt.skinOps.getNumberVertices(skin))
         self.bones = bones(skin)
         self.locked = locked_ids(obj, self.bones)
@@ -232,10 +178,16 @@ class Session:
         self.current = {}
         self.active = False
         self.written = set()
+        self.frame = ''
+        self.points = []
+        self.clamped = set()
+        self.drag_error = ''
 
     def check(self):
         if not rt.isValidNode(self.obj) or self.skin not in list(self.obj.modifiers):
             raise ValueError('模型或 Skin 已改变，请重新读取。')
+        if rt.modPanel.getCurrentObject() != self.skin or rt.subObjectLevel != 1 or list(rt.selection) != [self.obj]:
+            raise ValueError('请在当前模型的编辑封套模式下操作。')
         if rt.skinOps.getNumberVertices(self.skin) != self.count or bones(self.skin) != self.bones:
             raise ValueError('拓扑或骨骼列表已改变，请重新读取。')
 
@@ -247,6 +199,7 @@ class Session:
         self.vertices = {}
         if not ids:
             return
+        self.drag_error = ''
         for i, row in self.before.items():
             if (not row or abs(sum(row.values()) - 1) > 2e-5 or
                     rt.skinOps.isUnNormalizeVertex(self.skin, i) or rt.skinOps.isRigidVertex(self.skin, i)):
@@ -255,10 +208,11 @@ class Session:
                 raise ValueError(f'顶点 {i} 正在使用双四元数，请先切换至线性蒙皮。')
         supports = {i: sorted(set(row).union(extra)) for i, row in self.before.items()}
         starts = positions(self.obj, ids, self.count)
-        probes = bind_samples(self.obj, self.bones, supports, self.before, starts)
+        probes = bind_samples(self.obj, self.skin, self.bones, supports, self.before, starts)
         if probes is None:
-            probes = sample(self.obj, self.skin, ids, supports, self.count)
-        self.vertices = {i: Vertex(p, self.before[i], probes[i], self.locked) for i, p in zip(ids, starts)}
+            self.drag_error = '无法验证绑定姿势。可使用权重工具，请检查 Skin 前后的修改器。'
+        else:
+            self.vertices = {i: Vertex(p, self.before[i], probes[i], self.locked) for i, p in zip(ids, starts)}
         self.points = starts
         self.clamped = set()
         self.frame = str(rt.currentTime)
@@ -303,46 +257,67 @@ class Session:
             self.points = [v.start for v in self.vertices.values()]
             self.clamped.clear()
 
-    def revert(self, initial):
-        self.begin()
-        try:
-            self.written.update(initial)
-            with pymxs.undo(False):
-                write(self.skin, initial, verify=True)
-            self.current = initial
-            self.points = positions(self.obj, self.ids, self.count)
-            self.clamped.clear()
-            self.finish()
-        except Exception:
-            self.cancel()
-            raise
+    def commit(self, desired, title, expected=None):
+        self.check()
+        if tuple(rt.skinOps.getSelectedVertices(self.skin)) != self.ids:
+            raise ValueError('选择已更改，请重新操作。')
+        current = rows(self.skin, self.ids)
+        if any(different(current[i], row) for i, row in self.before.items()):
+            raise ValueError('权重已变动，请重新读取模型。')
+        if not any(different(row, self.before[i], 1e-7) for i, row in desired.items()):
+            return
+        with transaction(title):
+            remember(self.skin)
+            write(self.skin, desired, verify=True)
+            if expected is not None:
+                for index, p, q in zip(self.ids, expected, positions(self.obj, self.ids, self.count), strict=True):
+                    if math.dist(p,q) > max(.0005, math.dist(p,(0,0,0)) * .000005):
+                        raise ValueError(f'顶点 {index} 的位置与预览不符，已取消。')
+
+    def average(self):
+        from .weights import average
+        self.commit(average(self.before, self.locked, self.skin.bone_Limit), 'LX 平均选中权重')
 
     def finish(self):
         if not self.active:
             return
-        changed = {i: row for i, row in self.current.items() if different(row, self.before[i], 1e-7)}
-        if not changed:
-            self.cancel()
-            return
         try:
-            actual = positions(self.obj, self.ids, self.count)
-            readback = rows(self.skin, self.ids)
-            for (i, row), p, q in zip(self.current.items(), self.points, actual):
-                if different(row, readback[i]) or math.dist(p, q) > max(.0005, math.dist(p, (0, 0, 0)) * .000005):
-                    raise ValueError(f'顶点 {i} 的实际位置或权重与预览不符，已取消。')
-            with transaction('LX 拖点权重映射'):
-                self.history.record(self, {i: self.before[i] for i in changed}, changed)
-            self.active = False
-            self.current = self.before = readback
-            self.points = actual
-            for v, p in zip(self.vertices.values(), actual):
+            if not self.written:
+                return
+            # Restore the pre-drag state without displaying it. Do not hold Max
+            # open between input events or replay SkinOps from an undo callback.
+            desired = self.current
+            with pymxs.undo(False), pymxs.redraw(False):
+                write(self.skin, {i: self.before[i] for i in self.written})
+                positions(self.obj, self.ids, self.count)
+            self.commit(desired, 'LX 拖点权重映射', self.points)
+            self.current = self.before = rows(self.skin, self.ids)
+            for v, p in zip(self.vertices.values(), self.points):
                 v.start = p
         except Exception:
             self.cancel()
             raise
+        finally:
+            self.active = False
+
+    def native(self, command, *args):
+        self.check()
+        if not self.ids or tuple(rt.skinOps.getSelectedVertices(self.skin)) != self.ids:
+            raise ValueError('请先选择顶点。')
+        with transaction('LX 封套权重工具'):
+            result = getattr(rt.skinOps, command)(self.skin, *args)
+            if result is False:
+                raise ValueError('Skin 没有完成操作，请检查选点、骨骼和复制缓冲区。')
+            rt.redrawViews()
+            if self.locked:
+                for i, row in rows(self.skin, self.ids).items():
+                    if any(abs(row.get(k, 0.) - self.before[i].get(k, 0.)) > 2e-5 for k in self.locked):
+                        raise ValueError('操作会改变锁定影响，已取消。')
 
     def edit(self, bone, remove=False, amount=.05):
         self.check()
+        if tuple(rt.skinOps.getSelectedVertices(self.skin)) != self.ids:
+            raise ValueError('选区已改变，请重新选择。')
         if not self.ids or not rt.isValidNode(bone) or bone == self.obj:
             raise ValueError('请选择顶点和有效骨骼。')
         key = next((k for k, b in self.bones.items() if b == bone), None)
@@ -354,6 +329,7 @@ class Session:
             raise ValueError('请先处理未归一化或未赋权的顶点。')
         try:
             with transaction('LX 剔除影响' if remove else 'LX 添加影响'):
+                remember(self.skin)
                 if adding:
                     rt.skinOps.addBone(self.skin, bone, 1)
                     rt.completeRedraw()
@@ -384,12 +360,10 @@ class Session:
                 # Adding a bone may recalculate envelopes elsewhere in the mesh.
                 now = rows(self.skin, old) if adding else old
                 touched = {i for i in old if different(old[i], desired[i]) or different(old[i], now[i])}
-                write(self.skin, {i: desired[i] for i in touched}, verify=True)
+                write(self.skin, {i: desired[i] for i in touched.union(self.ids)}, verify=True)
                 actual = rows(self.skin, old)
                 if any(different(desired[i], actual[i]) for i in old):
                     raise RuntimeError('Skin 自动包络修改了其他顶点，已停止。')
-                if touched or adding:
-                    self.history.record(self, {i: old[i] for i in touched}, {i: desired[i] for i in touched})
         except Exception:
             self.bones = bones(self.skin)
             with pymxs.undo(False):
