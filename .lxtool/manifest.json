@@ -3,7 +3,7 @@
   "kind": "lx-tool",
   "name": "Max 工具集",
   "description": "管理 Max 实例，在 Max 内完成骨骼、蒙皮、权重与表情流程。",
-  "version": "0.0.17",
+  "version": "0.0.18",
   "category": "DCC 工具",
   "icon": ".lxtool/icon.png",
   "readme": ".lxtool/README.md",
@@ -116,7 +116,7 @@
     "drag_weights/viewport.ms": "2cb6b5f15532cac7ac520d7853122a02871a142aceb742fe95afdcb4a33c682b",
     "drag_weights/window.py": "42cf6b2cf638a273a148393a8913e51ef11eeb6be4a93292efce23909003dddb"
   },
-  "releaseNotes": "UV 重叠把外框与孔洞统一为轮廓，可逐圈配边、调相位和查看临时桥接。未配对轮廓会列出编号，可按内部顶点处理。镜像 B 直接显示在预览中，支持拖动和松手复位。",
-  "publishedAt": "2026-11-26",
+  "releaseNotes": "在「角色与绑定」新增拖点权重映射。面板可在 Max 内浮动或停靠。用原生移动轴拖动单点或多点，按当前姿势反算 Skin 权重，各点独立限制到可达位置。支持骨骼高亮、权重连线、增减影响、撤销和重做。需要 Max 2025 或更新版本。",
+  "publishedAt": "2026-12-15",
   "minClientVersion": "0.0.2"
 }
