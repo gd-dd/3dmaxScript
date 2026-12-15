@@ -34,11 +34,11 @@
     "自定义公式关键帧.ms": "a1cdc7aca71f9906f757d172eb75dba5a16da503bd849e74cff1b4c54c0fb851",
     ".lxtool/icon.png": "ad4088b8e786172e357797ca93f37dc7f5097b509dc99904ef5cae534f56ddeb",
     ".lxtool/panel.json": "7692bf6b7411a17ce635ee3243bcc00f568686e5ecaddf0d0d304d675286fee3",
-    ".lxtool/README.md": "7b66f305573bed807dd100951c0453ec1c2b763ee2a5d083064a505a2cf0eb43",
+    ".lxtool/README.md": "49496e5c78747f08f518fd12a81fbd4f8e58159617217ea34053bebac9fad65f",
     "bridge/LXMaxBridge.ms": "96a6ea2bce8d13a9af851b17cdac90c5baa6b1d13e03b6c0ecd876551e4246dd",
     "bin/LXMaxSession.exe": "5ca856ec4ba4fe524001ecdd598f3134e9030e5c5db8816dc577687b24f22c52",
-    "ui/panel.py": "0e396d793ecbbda36e144b83e8bc9be12d3caa5eaab934e9433dda3f3422b8c1",
-    "ui/tools.json": "bd55fbc0e9c90ef8d1859e0cca4a84cb1a18a19a453a32ed4a35867fa50c3bea",
+    "ui/panel.py": "59ff678ce8ba4eff673153f58209004d5c943573c77cfb252f48cc9c3bc545ac",
+    "ui/tools.json": "9b1529c06badfd7cecca2c2c372e1eb2ac7555f5a4ac7071c7eb5cb6945b3d92",
     "ui/transport.py": "2ad7fb6f0ba7b78a72e24c5c59b427aa30abe5b33e6b34f9675305813aea63c4",
     "rig/__init__.py": "e44171c74d108e38713948bb319f2f6b1d8ab98632fb067ccf50b57642cca308",
     "rig/weights.py": "55fbb679ee436f514d2f0da7e7a6d3330d06408370cec07153daff9cc5e1a60c",
@@ -114,7 +114,7 @@
     "drag_weights/skin.py": "be2587f211497e37cef45b5ab00ac7ea57156e71f11c808801c13c1106de800c",
     "drag_weights/solver.py": "966d0afbe970c20a41014f1c27b3d8bb9466c2d191da37e43eb774676a8069f7",
     "drag_weights/viewport.ms": "2cb6b5f15532cac7ac520d7853122a02871a142aceb742fe95afdcb4a33c682b",
-    "drag_weights/window.py": "b2b314711ee2a965db33f81aa368e5b9605bdbe472f11ccb1b72366ea7f68327"
+    "drag_weights/window.py": "42cf6b2cf638a273a148393a8913e51ef11eeb6be4a93292efce23909003dddb"
   },
   "releaseNotes": "UV 重叠把外框与孔洞统一为轮廓，可逐圈配边、调相位和查看临时桥接。未配对轮廓会列出编号，可按内部顶点处理。镜像 B 直接显示在预览中，支持拖动和松手复位。",
   "publishedAt": "2026-11-26",

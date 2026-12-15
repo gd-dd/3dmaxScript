@@ -8,8 +8,8 @@ import qtmax
 from pymxs import runtime as rt
 from PySide6.QtCore import Qt, QTimer, QRectF
 from PySide6.QtGui import QColor, QIcon, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout, QHeaderView,
-                               QLabel, QPushButton, QSizePolicy, QSpinBox, QStyledItemDelegate, QTreeWidget,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDockWidget, QFrame, QHBoxLayout, QHeaderView,
+                               QLabel, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStyledItemDelegate, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 from shiboken6 import isValid
 
@@ -87,14 +87,14 @@ class WeightBar(QStyledItemDelegate):
         painter.restore()
 
 
-class WeightWindow(QDialog):
+class WeightWindow(QDockWidget):
     def __init__(self, parent):
-        super().__init__(parent, Qt.WindowType.Tool)
+        super().__init__('LX · 拖点权重映射', parent)
+        self.setObjectName('LXDragWeightsDock')
+        self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle('LX · 拖点权重映射')
         self.setWindowIcon(QIcon(str(ROOT / '.lxtool/icon.png')))
         self.setMinimumWidth(354)
-        self.resize(402, 650)
         self.setStyleSheet(STYLE + STYLE_EXTRA)
         self.session = self.handle = self.display = None
         self.busy = self.refresh_needed = False
@@ -103,9 +103,15 @@ class WeightWindow(QDialog):
         self.extra = set()
         self.items = {}
         self.original = None
-        layout = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidget(scroll)
+        content = QWidget()
+        layout = QVBoxLayout(content)
+        scroll.setWidget(content)
         layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
         header = row(layout)
         logo = label('')
         logo.setPixmap(QPixmap(str(ROOT / '.lxtool/icon.png')).scaled(
@@ -116,6 +122,7 @@ class WeightWindow(QDialog):
         card = QFrame()
         card.setObjectName('card')
         info = QVBoxLayout(card)
+        info.setContentsMargins(10, 7, 10, 7)
         info.setSpacing(4)
         self.model = label('选择带 Skin 的模型', 'heading')
         self.model.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -153,6 +160,7 @@ class WeightWindow(QDialog):
         layout.addWidget(self.influence_title)
         self.tree = QTreeWidget()
         self.tree.setRootIsDecorated(False)
+        self.tree.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.tree.setMinimumHeight(100)
         self.tree.setHeaderLabels(['骨骼', '权重', '占比'])
         self.tree.header().setStretchLastSection(False)
@@ -511,7 +519,10 @@ class WeightWindow(QDialog):
         elif self.display and (rt.LXDragPoseDirty or str(rt.currentTime) != s.frame):
             self.read()
 
-    def reject(self):
+    def keyPressEvent(self, event):
+        if event.key() != Qt.Key.Key_Escape:
+            return super().keyPressEvent(event)
+        event.accept()
         if self.handle:
             self.run(self.stop)
         else:
@@ -527,7 +538,7 @@ class WeightWindow(QDialog):
             rt.unregisterRedrawViewsCallback(rt.LXDragDraw)
             rt.redrawViews()
             _window = None
-            event.accept()
+            super().closeEvent(event)
 
 
 def native_preview():
@@ -554,7 +565,7 @@ def scene_event(event):
 def show():
     global _window, _history
     if _window and isValid(_window):
-        _window.showNormal()
+        _window.show()
         _window.raise_()
         return
     rt.fileIn(str(ROOT / 'drag_weights/viewport.ms'), quiet=True)
@@ -565,7 +576,16 @@ def show():
     for event in ('sceneUndo', 'sceneRedo', 'filePreSave', 'filePreOpen', 'systemPreNew', 'systemPreReset'):
         code = f'python.Execute "from drag_weights.window import scene_event; scene_event(\'{event}\')"'
         rt.callbacks.addScript(rt.Name(event), code, id=tag)
-    _window = WeightWindow(qtmax.GetQMaxMainWindow())
+    main = qtmax.GetQMaxMainWindow()
+    _window = WeightWindow(main)
+    main.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, _window)
+    _window.setFloating(True)
+    bounds = main.screen().availableGeometry()
+    _window.resize(402, min(700, max(360, bounds.height() - 72)))
+    frame = main.frameGeometry()
+    x = min(bounds.right() - _window.width() - 12, frame.right() - _window.width() - 40)
+    y = min(bounds.bottom() - _window.height() - 12, frame.top() + 100)
+    _window.move(max(bounds.left(), x), max(bounds.top() + 32, y))
     _window.show()
     _window.raise_()
     if len(rt.selection) == 1 and any(rt.classOf(m) == rt.Skin for m in rt.selection[0].modifiers):

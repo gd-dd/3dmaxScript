@@ -144,6 +144,23 @@ class MaxLayoutTests(unittest.TestCase):
         self.panel.command.assert_called_once_with('run', sessionId='max-one', toolId='retarget')
         self.assertFalse(self.panel.buttons['retarget'].isEnabled())
 
+    def test_drag_weights_next_to_skin_opens_only_in_the_chosen_max(self):
+        button = self.panel.buttons['drag-weights']
+        _, buttons, title = self.panel.tool_grids[0]
+        self.assertEqual(title.text(), '角色与绑定')
+        self.assertEqual(buttons[:2], [self.panel.buttons['rig-workbench'], button])
+        self.panel.command = mock.Mock()
+        self.panel.apply_response(dict(sessions=[]))
+        self.assertTrue(button.isVisible())
+        self.assertFalse(button.isEnabled())
+        button.click()
+        self.panel.command.assert_not_called()
+        self.panel.apply_response(dict(sessions=SESSIONS))
+        select(self.panel, 'max-two')
+        button.click()
+        self.panel.command.assert_called_once_with('run', sessionId='max-two', toolId='drag-weights')
+        self.assertFalse(button.isEnabled())
+
     def test_primary_combo_and_secondary_details_keep_one_explicit_target(self):
         choice = self.panel.session_choice
         choice.setFocus()

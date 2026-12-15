@@ -13,7 +13,7 @@
     {
       "id": "drag-weights",
       "label": "拖点权重映射",
-      "description": "拖动 Skin 顶点，按当前姿势反算单点或多点权重",
+      "description": "在选中 Max 内打开可停靠面板，拖动 Skin 顶点反算单点或多点权重",
       "group": "绑定"
     },
     {
